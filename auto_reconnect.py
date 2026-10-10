@@ -11,7 +11,9 @@ import sys
 import re
 import csv
 import os
+import ctypes
 import winsound
+from ctypes import wintypes
 from collections import deque
 from datetime import datetime, timedelta
 
@@ -559,23 +561,169 @@ def list_saved_wifi_profiles():
     return profiles
 
 
-def get_available_wifi_networks():
+WLAN_SCAN_WAIT_SEC = 4.0
+_wlanapi_configured = False
+
+
+class _WLAN_GUID(ctypes.Structure):
+    _fields_ = [
+        ("Data1", wintypes.DWORD),
+        ("Data2", wintypes.WORD),
+        ("Data3", wintypes.WORD),
+        ("Data4", wintypes.BYTE * 8),
+    ]
+
+
+class _WLAN_INTERFACE_INFO(ctypes.Structure):
+    _fields_ = [
+        ("InterfaceGuid", _WLAN_GUID),
+        ("strInterfaceDescription", wintypes.WCHAR * 256),
+        ("isState", wintypes.DWORD),
+    ]
+
+
+class _WLAN_INTERFACE_INFO_LIST(ctypes.Structure):
+    _fields_ = [
+        ("dwNumberOfItems", wintypes.DWORD),
+        ("dwIndex", wintypes.DWORD),
+        ("InterfaceInfo", _WLAN_INTERFACE_INFO * 1),
+    ]
+
+
+_WLAN_INTERFACE_STATE_CONNECTED = 1
+
+
+def _configure_wlanapi(wlanapi):
+    global _wlanapi_configured
+    if _wlanapi_configured:
+        return
+    wlanapi.WlanOpenHandle.argtypes = [
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(wintypes.HANDLE),
+    ]
+    wlanapi.WlanOpenHandle.restype = wintypes.DWORD
+    wlanapi.WlanEnumInterfaces.argtypes = [
+        wintypes.HANDLE,
+        wintypes.LPVOID,
+        ctypes.POINTER(ctypes.POINTER(_WLAN_INTERFACE_INFO_LIST)),
+    ]
+    wlanapi.WlanEnumInterfaces.restype = wintypes.DWORD
+    wlanapi.WlanScan.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(_WLAN_GUID),
+        wintypes.LPVOID,
+        wintypes.LPVOID,
+        wintypes.LPVOID,
+    ]
+    wlanapi.WlanScan.restype = wintypes.DWORD
+    wlanapi.WlanFreeMemory.argtypes = [wintypes.LPVOID]
+    wlanapi.WlanFreeMemory.restype = None
+    wlanapi.WlanCloseHandle.argtypes = [wintypes.HANDLE, wintypes.LPVOID]
+    wlanapi.WlanCloseHandle.restype = wintypes.DWORD
+    _wlanapi_configured = True
+
+
+def request_wifi_scan(wait_seconds=WLAN_SCAN_WAIT_SEC):
+    """
+    Request a WiFi rescan via Win32 WlanScan (does not disconnect).
+    Updates the cache that `netsh wlan show networks` reads.
+    """
+    try:
+        wlanapi = ctypes.windll.wlanapi
+        _configure_wlanapi(wlanapi)
+    except OSError as e:
+        print(f"WiFi scan unavailable (wlanapi): {e}")
+        return False
+
+    negotiated = wintypes.DWORD()
+    client_handle = wintypes.HANDLE()
+    ret = wlanapi.WlanOpenHandle(
+        2, None, ctypes.byref(negotiated), ctypes.byref(client_handle)
+    )
+    if ret != 0:
+        print(f"WiFi scan failed: WlanOpenHandle error {ret}")
+        return False
+
+    iface_list_ptr = None
+    try:
+        ptr = ctypes.POINTER(_WLAN_INTERFACE_INFO_LIST)()
+        ret = wlanapi.WlanEnumInterfaces(client_handle, None, ctypes.byref(ptr))
+        if ret != 0:
+            print(f"WiFi scan failed: WlanEnumInterfaces error {ret}")
+            return False
+        iface_list_ptr = ptr
+
+        count = iface_list_ptr.contents.dwNumberOfItems
+        if count == 0:
+            print("WiFi scan failed: no wireless interfaces found")
+            return False
+
+        if count == 1:
+            ifaces = iface_list_ptr.contents.InterfaceInfo
+        else:
+            array_type = _WLAN_INTERFACE_INFO * count
+            ifaces = ctypes.cast(
+                ctypes.byref(iface_list_ptr.contents.InterfaceInfo),
+                ctypes.POINTER(array_type),
+            ).contents
+
+        chosen = None
+        for i in range(count):
+            iface = ifaces[i]
+            if iface.isState == _WLAN_INTERFACE_STATE_CONNECTED:
+                chosen = iface
+                break
+        if chosen is None:
+            chosen = ifaces[0]
+
+        ret = wlanapi.WlanScan(
+            client_handle,
+            ctypes.byref(chosen.InterfaceGuid),
+            None,
+            None,
+            None,
+        )
+        if ret != 0:
+            print(f"WiFi scan failed: WlanScan error {ret}")
+            return False
+
+        if wait_seconds > 0:
+            time.sleep(wait_seconds)
+        return True
+    except Exception as e:
+        print(f"WiFi scan error: {e}")
+        return False
+    finally:
+        if iface_list_ptr is not None:
+            wlanapi.WlanFreeMemory(iface_list_ptr)
+        wlanapi.WlanCloseHandle(client_handle, None)
+
+
+def get_available_wifi_networks(refresh=False, scan_wait_seconds=WLAN_SCAN_WAIT_SEC):
     """
     Get the set of WiFi networks currently broadcasting (available to connect to).
-    
-    Returns:
-        Set of SSID strings that are currently available
+
+    If refresh is True, calls WlanScan first so the list is not stale cached data.
     """
+    if refresh:
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
+        if request_wifi_scan(wait_seconds=scan_wait_seconds):
+            print(f"[{ts}] WiFi network list refreshed (WlanScan)")
+        else:
+            print(f"[{ts}] WiFi scan failed; using last cached network list")
+
     available = set()
     try:
         result = subprocess.run(
             ["netsh", "wlan", "show", "networks"],
             capture_output=True,
-            text=True
+            text=True,
         )
         if result.returncode != 0:
             return available
-        
+
         # Parse output for SSID entries
         # Typical line: "SSID 1 : MyNetworkName"
         for line in result.stdout.splitlines():
@@ -586,21 +734,15 @@ def get_available_wifi_networks():
                     available.add(ssid)
     except Exception as e:
         print(f"Error listing available WiFi networks: {e}")
-    
+
     return available
 
 
-def is_wifi_network_available(ssid):
+def is_wifi_network_available(ssid, refresh=True):
     """
     Check if a specific WiFi network (SSID) is currently available/broadcasting.
-    
-    Args:
-        ssid: The SSID to check for
-    
-    Returns:
-        True if the SSID is available, False otherwise
     """
-    available = get_available_wifi_networks()
+    available = get_available_wifi_networks(refresh=refresh)
     return ssid in available
 
 
@@ -668,8 +810,8 @@ def try_saved_wifi_profiles(host, ssid_usage, exclude_ssid=None, limit=5):
         print("No alternative saved WiFi profiles to try.")
         return False, None
 
-    # Get currently available WiFi networks
-    available_networks = get_available_wifi_networks()
+    # Refresh scan, then read currently available WiFi networks
+    available_networks = get_available_wifi_networks(refresh=True)
     if not available_networks:
         print("No WiFi networks available (no signal detected).")
         return False, None
