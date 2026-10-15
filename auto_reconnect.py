@@ -794,7 +794,7 @@ def get_ranked_ssid_candidates(ssid_usage, saved_profiles=None, exclude_ssid=Non
     return candidates[:limit]
 
 
-def try_saved_wifi_profiles(host, ssid_usage, exclude_ssid=None, limit=5):
+def try_saved_wifi_profiles(host, ssid_usage, exclude_ssid=None, limit=8):
     """
     Try connecting to ranked saved WiFi profiles until one passes the ping check.
     Only attempts to connect to profiles that have an available WiFi signal.
