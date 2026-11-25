@@ -622,7 +622,105 @@ def _configure_wlanapi(wlanapi):
     wlanapi.WlanFreeMemory.restype = None
     wlanapi.WlanCloseHandle.argtypes = [wintypes.HANDLE, wintypes.LPVOID]
     wlanapi.WlanCloseHandle.restype = wintypes.DWORD
+    wlanapi.WlanSetInterface.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(_WLAN_GUID),
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.LPVOID,
+    ]
+    wlanapi.WlanSetInterface.restype = wintypes.DWORD
     _wlanapi_configured = True
+
+
+class _WLAN_PHY_RADIO_STATE(ctypes.Structure):
+    _fields_ = [
+        ("dot11SoftwareRadioState", wintypes.DWORD),
+        ("dot11HardwareRadioState", wintypes.DWORD),
+    ]
+
+
+_DOT11_RADIO_STATE_ON = 1
+_DOT11_RADIO_STATE_OFF = 2
+_WLAN_INTF_OPCODE_RADIO_STATE = 8
+
+
+def _wlan_interface_array(iface_list_ptr):
+    count = iface_list_ptr.contents.dwNumberOfItems
+    if count == 0:
+        return []
+    if count == 1:
+        return [iface_list_ptr.contents.InterfaceInfo[0]]
+    array_type = _WLAN_INTERFACE_INFO * count
+    ifaces = ctypes.cast(
+        ctypes.byref(iface_list_ptr.contents.InterfaceInfo),
+        ctypes.POINTER(array_type),
+    ).contents
+    return [ifaces[i] for i in range(count)]
+
+
+def set_wifi_radio_off():
+    """Turn the WiFi software radio off (Action Center–equivalent Software Off)."""
+    try:
+        wlanapi = ctypes.windll.wlanapi
+        _configure_wlanapi(wlanapi)
+    except OSError as e:
+        print(f"Cannot turn WiFi radio off (wlanapi): {e}")
+        return False
+
+    negotiated = wintypes.DWORD()
+    client_handle = wintypes.HANDLE()
+    ret = wlanapi.WlanOpenHandle(
+        2, None, ctypes.byref(negotiated), ctypes.byref(client_handle)
+    )
+    if ret != 0:
+        print(f"Turn WiFi radio off failed: WlanOpenHandle error {ret}")
+        return False
+
+    iface_list_ptr = None
+    try:
+        ptr = ctypes.POINTER(_WLAN_INTERFACE_INFO_LIST)()
+        ret = wlanapi.WlanEnumInterfaces(client_handle, None, ctypes.byref(ptr))
+        if ret != 0:
+            print(f"Turn WiFi radio off failed: WlanEnumInterfaces error {ret}")
+            return False
+        iface_list_ptr = ptr
+
+        ifaces = _wlan_interface_array(iface_list_ptr)
+        if not ifaces:
+            print("Turn WiFi radio off failed: no wireless interfaces found")
+            return False
+
+        radio_state = _WLAN_PHY_RADIO_STATE(
+            _DOT11_RADIO_STATE_OFF,
+            _DOT11_RADIO_STATE_ON,
+        )
+        any_ok = False
+        for iface in ifaces:
+            ret = wlanapi.WlanSetInterface(
+                client_handle,
+                ctypes.byref(iface.InterfaceGuid),
+                _WLAN_INTF_OPCODE_RADIO_STATE,
+                ctypes.sizeof(radio_state),
+                ctypes.byref(radio_state),
+                None,
+            )
+            if ret == 0:
+                any_ok = True
+            else:
+                print(
+                    f"WlanSetInterface (radio off) error {ret} on "
+                    f"{iface.strInterfaceDescription}"
+                )
+        return any_ok
+    except Exception as e:
+        print(f"Error turning WiFi radio off: {e}")
+        return False
+    finally:
+        if iface_list_ptr is not None:
+            wlanapi.WlanFreeMemory(iface_list_ptr)
+        wlanapi.WlanCloseHandle(client_handle, None)
 
 
 def request_wifi_scan(wait_seconds=WLAN_SCAN_WAIT_SEC):
@@ -655,23 +753,13 @@ def request_wifi_scan(wait_seconds=WLAN_SCAN_WAIT_SEC):
             return False
         iface_list_ptr = ptr
 
-        count = iface_list_ptr.contents.dwNumberOfItems
-        if count == 0:
+        ifaces = _wlan_interface_array(iface_list_ptr)
+        if not ifaces:
             print("WiFi scan failed: no wireless interfaces found")
             return False
 
-        if count == 1:
-            ifaces = iface_list_ptr.contents.InterfaceInfo
-        else:
-            array_type = _WLAN_INTERFACE_INFO * count
-            ifaces = ctypes.cast(
-                ctypes.byref(iface_list_ptr.contents.InterfaceInfo),
-                ctypes.POINTER(array_type),
-            ).contents
-
         chosen = None
-        for i in range(count):
-            iface = ifaces[i]
+        for iface in ifaces:
             if iface.isState == _WLAN_INTERFACE_STATE_CONNECTED:
                 chosen = iface
                 break
