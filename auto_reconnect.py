@@ -943,7 +943,78 @@ def ensure_internet_after_wifi_available(host, ssid_usage, context=""):
         return True
 
     print("Could not establish a healthy connection from saved profiles.")
+    return False
+
+
+def set_wifi_radio_off():
+    """Turn the WiFi software radio off. Returns True if it is off afterward."""
+    script = r"""
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+    $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and
+    $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+})[0]
+function Await($WinRtTask, $ResultType) {
+    $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)
+    $netTask = $asTask.Invoke($null, @($WinRtTask))
+    $netTask.Wait(-1) | Out-Null
+    $netTask.Result
+}
+$null = [Windows.Devices.Radios.Radio,Windows.System.Devices,ContentType=WindowsRuntime]
+$null = [Windows.Devices.Radios.RadioAccessStatus,Windows.System.Devices,ContentType=WindowsRuntime]
+$null = [Windows.Devices.Radios.RadioState,Windows.System.Devices,ContentType=WindowsRuntime]
+$access = Await ([Windows.Devices.Radios.Radio]::RequestAccessAsync()) ([Windows.Devices.Radios.RadioAccessStatus])
+if ($access -ne 'Allowed') { throw "Radio access denied: $access" }
+$radios = Await ([Windows.Devices.Radios.Radio]::GetRadiosAsync()) ([System.Collections.Generic.IReadOnlyList[Windows.Devices.Radios.Radio]])
+$wifi = $radios | Where-Object { $_.Kind -eq 'WiFi' } | Select-Object -First 1
+if (-not $wifi) { throw 'No WiFi radio found' }
+$result = Await ($wifi.SetStateAsync([Windows.Devices.Radios.RadioState]::Off)) ([Windows.Devices.Radios.RadioAccessStatus])
+if ($result -ne 'Allowed') { throw "SetState failed: $result" }
+Write-Output 'ok'
+"""
+    try:
+        result = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except Exception as e:
+        print(f"Error turning WiFi radio off: {e}")
+        return False
+    if result.returncode == 0 and "ok" in (result.stdout or ""):
+        time.sleep(1)
+        return True
+    detail = (result.stderr or result.stdout or "").strip()
+    print(f"Could not turn WiFi radio off: {detail}")
+    return False
+
+
+def note_no_working_ssid(resets_this_hour):
+    """
+    No saved SSID has a working connection.
+    Clear this hour's per-SSID reset counts and turn the WiFi radio off.
+    Returns True if the radio was switched off.
+    """
+    cleared = sorted(ssid for ssid in resets_this_hour if ssid and ssid != "unknown")
+    resets_this_hour.clear()
+    if cleared:
+        print(f"Hourly reset counts cleared for: {', '.join(cleared)}")
+    else:
+        print("Hourly reset counts cleared.")
+    print("No working connection on any saved SSID. Turning WiFi radio off.")
     play_failure_beep()
+    if set_wifi_radio_off():
+        print(
+            "WiFi radio is off. Hourly reset counts stay at zero; "
+            "they start fresh when the radio is switched back on."
+        )
+        return True
+    print(
+        "Could not turn the WiFi radio off. "
+        "SSID switching is paused until the radio is toggled or the hour changes."
+    )
     return False
 
 
@@ -998,6 +1069,9 @@ def reconnect_wifi(host="www.google.com", ssid_usage=None, resets_this_hour=None
     Disconnect and reconnect WiFi. Verifies with a ping burst; does not accept a poor link.
     If the current SSID is still under the hourly reset cap, retries disconnect/reconnect once.
     Otherwise tries ranked saved profiles.
+
+    Returns (success, no_working_ssid).
+    no_working_ssid is True when saved SSIDs were tried and none had a usable connection.
     """
     ssid_usage = ssid_usage if ssid_usage is not None else {}
     resets_this_hour = resets_this_hour if resets_this_hour is not None else {}
@@ -1015,7 +1089,7 @@ def reconnect_wifi(host="www.google.com", ssid_usage=None, resets_this_hour=None
 
     try:
         if not wlan_disconnect():
-            return False
+            return False, False
 
         print("\nWaiting 2 seconds before reconnecting...")
         time.sleep(2)
@@ -1027,13 +1101,12 @@ def reconnect_wifi(host="www.google.com", ssid_usage=None, resets_this_hour=None
             ok = try_saved_wifi_profiles(host, ssid_usage)[0]
             if ok:
                 play_success_chime()
-            else:
-                play_failure_beep()
-            return ok
+                return True, False
+            return False, True
 
         if verify_connection_healthy(host):
             play_success_chime()
-            return True
+            return True, False
 
         reset_count = resets_this_hour.get(current_ssid, 0)
         if reset_count < MAX_RESETS_PER_SSID_PER_HOUR:
@@ -1051,7 +1124,7 @@ def reconnect_wifi(host="www.google.com", ssid_usage=None, resets_this_hour=None
                 connected, _profile = connect_wifi_target(same_target)
                 if connected and verify_connection_healthy(host, sleep_before_ping=False):
                     play_success_chime()
-                    return True
+                    return True, False
 
         print(
             f"\nPoor connection persists "
@@ -1060,14 +1133,13 @@ def reconnect_wifi(host="www.google.com", ssid_usage=None, resets_this_hour=None
         ok = try_saved_wifi_profiles(host, ssid_usage, exclude_ssid=current_ssid)[0]
         if ok:
             play_success_chime()
-        else:
-            play_failure_beep()
-        return ok
+            return True, False
+        return False, True
 
     except Exception as e:
         print(f"Error reconnecting WiFi: {e}")
         play_failure_beep()
-        return False
+        return False, False
 
 
 def main():
@@ -1115,6 +1187,19 @@ def main():
     ping_counter = 0
     ssid_sample_every_pings = 12
     wifi_radio_was_off = False
+    ssid_search_paused = False
+
+    def give_up_no_working_ssid():
+        nonlocal wifi_radio_was_off, ssid_search_paused, consecutive_failures
+        note_no_working_ssid(resets_this_hour)
+        consecutive_failures = 0
+        latency_window.clear()
+        if not is_wifi_radio_on():
+            wifi_radio_was_off = True
+            ssid_search_paused = False
+            return True
+        ssid_search_paused = True
+        return False
 
     # Schedule periodic SSID checks on the hour
     hour_start = script_start_time.replace(minute=0, second=0, microsecond=0)
@@ -1128,7 +1213,8 @@ def main():
     next_hourly_finalize = current_hour_start + timedelta(hours=1)
 
     if is_wifi_radio_on():
-        ensure_internet_after_wifi_available(host, ssid_usage, "startup")
+        if not ensure_internet_after_wifi_available(host, ssid_usage, "startup"):
+            give_up_no_working_ssid()
 
     try:
         while True:
@@ -1141,6 +1227,7 @@ def main():
                 finalize_hour_to_ssid_usage(prev_hour_start, prev_hour_end, ssid_usage, resets_this_hour)
                 write_ssid_usage_csv(ssid_usage)
                 resets_this_hour = {}
+                ssid_search_paused = False
                 next_hourly_finalize = next_hourly_finalize + timedelta(hours=1)
 
             # Periodic SSID check each hour
@@ -1180,11 +1267,15 @@ def main():
                     "WiFi radio is on — resuming monitoring"
                 )
                 wifi_radio_was_off = False
+                ssid_search_paused = False
                 consecutive_failures = 0
                 latency_window.clear()
-                ensure_internet_after_wifi_available(
+                resets_this_hour.clear()
+                if not ensure_internet_after_wifi_available(
                     host, ssid_usage, "WiFi radio restored"
-                )
+                ):
+                    give_up_no_working_ssid()
+                    continue
 
             # Ping the host
             success, latency_ms = ping_host(host)
@@ -1219,15 +1310,21 @@ def main():
                     else:
                         print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] ✓ Ping{ssid_suffix}")
                 consecutive_failures = 0
+                if ssid_search_paused:
+                    print("Connection is back — SSID switching is active again")
+                    ssid_search_paused = False
             else:
                 consecutive_failures += 1
                 print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] ✗ Failed ({consecutive_failures}/{required_failures} consecutive_failures){ssid_suffix}")
                 
                 # If we've reached the threshold, reconnect WiFi
-                if consecutive_failures >= required_failures:
+                if consecutive_failures >= required_failures and not ssid_search_paused:
                     print(f"\n⚠ {consecutive_failures} consecutive failures!")
-                    reconnect_wifi(host, ssid_usage, resets_this_hour)
+                    _ok, no_working_ssid = reconnect_wifi(host, ssid_usage, resets_this_hour)
                     record_reset()
+                    if no_working_ssid:
+                        give_up_no_working_ssid()
+                        continue
                     # Record new SSID from this point forward
                     record_ssid_event(datetime.now(), get_wifi_ssid())
                     resets_this_hour[current_ssid] = resets_this_hour.get(current_ssid, 0) + 1
@@ -1244,10 +1341,13 @@ def main():
             # Check latency-based reconnect condition (7 of last 10 pings slow)
             if len(latency_window) == window_size:
                 slow_count = sum(1 for is_slow_entry in latency_window if is_slow_entry)
-                if slow_count >= slow_threshold_count:
+                if slow_count >= slow_threshold_count and not ssid_search_paused:
                     print(f"\n⚠ Slow connection: {slow_count} of last {window_size} pings exceeded {latency_threshold_ms} ms")
-                    reconnect_wifi(host, ssid_usage, resets_this_hour)
+                    _ok, no_working_ssid = reconnect_wifi(host, ssid_usage, resets_this_hour)
                     record_reset()
+                    if no_working_ssid:
+                        give_up_no_working_ssid()
+                        continue
                     # Record new SSID from this point forward
                     record_ssid_event(datetime.now(), get_wifi_ssid())
                     resets_this_hour[current_ssid] = resets_this_hour.get(current_ssid, 0) + 1
@@ -1261,10 +1361,11 @@ def main():
                     print("Resuming monitoring...")
                     print("="*50 + "\n")
 
-            # If we've reset the current SSID 3 times within this hour, try top 5 SSIDs
+            # If we've reset the current SSID 3 times within this hour, try top SSIDs once.
+            # A failed search is "no solution": radio off and hourly counts cleared, not another loop.
             hour_key = _current_hour_key()
             current_ssid_resets = resets_this_hour.get(current_ssid, 0)
-            if current_ssid_resets >= MAX_RESETS_PER_SSID_PER_HOUR:
+            if not ssid_search_paused and current_ssid_resets >= MAX_RESETS_PER_SSID_PER_HOUR:
                 print(
                     f"\n⚠ SSID '{current_ssid}' has been reset {current_ssid_resets} times this hour "
                     f"({hour_key.strftime('%Y-%m-%d %H:00')}). Trying top SSIDs..."
@@ -1274,17 +1375,18 @@ def main():
                     host, ssid_usage, exclude_ssid=current_ssid
                 )
                 if switched:
+                    exhausted = current_ssid
                     record_ssid_event(datetime.now(), candidate)
                     consecutive_failures = 0
                     latency_window.clear()
                     print(f"✓ Switched to {candidate}")
                     play_success_chime()
-                    resets_this_hour[current_ssid] = 0
+                    resets_this_hour[exhausted] = 0
+                    resets_this_hour[candidate] = 0
                 else:
-                    resets_this_hour[current_ssid] = max(
-                        resets_this_hour.get(current_ssid, 0), MAX_RESETS_PER_SSID_PER_HOUR
-                    )
-                    play_failure_beep()
+                    print("Saved SSIDs were tried and none has a working connection.")
+                    give_up_no_working_ssid()
+                    continue
 
             # Wait before next ping
             time.sleep(ping_interval)
